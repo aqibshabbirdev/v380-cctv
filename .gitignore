@@ -25,3 +25,6 @@ live.py
 # --- OS / editor junk ---
 .DS_Store
 *.swp
+
+# --- Reel build folder (node_modules, raw screenshots) ---
+reel/

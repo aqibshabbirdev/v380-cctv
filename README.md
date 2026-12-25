@@ -11,6 +11,11 @@ via Tailscale, see below).
 
 ![status: works](https://img.shields.io/badge/status-working-brightgreen)
 
+<p align="center">
+  <a href="docs/reel.mp4"><img src="docs/reel.gif" alt="V380 CCTV demo reel" width="300"></a>
+  <br><sub>Click for the full-quality video.</sub>
+</p>
+
 ## Features
 
 - **Live view** in the browser (H.264 → HLS, low latency).
