@@ -1,0 +1,27 @@
+# --- Secrets & personal data (NEVER commit) ---
+cameras.json
+rec/
+web/
+
+# --- Logs ---
+*.log
+
+# --- Rust build output ---
+v380rs/target/
+
+# --- Vendor / third-party / reverse-engineering inputs ---
+apk/
+tools/
+# Decompiled APK sources (third-party / copyrighted). NOT our Rust src (that is v380rs/src).
+/src/
+
+# --- Reverse-engineering experiment scripts (hardcoded to one camera) ---
+audio_enable_test.py
+audio_probe.py
+siren_audio_test.py
+control_fuzz.py
+live.py
+
+# --- OS / editor junk ---
+.DS_Store
+*.swp

@@ -1,0 +1,16 @@
+{
+  "_comment": "Copy this file to cameras.json and fill in your own camera. Run `v380rs discover` to find the device id and IP. The top-level key is the device id as a STRING; it must match the number in the cameras[].dev field.",
+
+  "12345678": {
+    "user": "admin",
+    "password": "YOUR_CAMERA_PASSWORD"
+  },
+
+  "cameras": [
+    {
+      "name": "home",
+      "ip": "192.168.1.50",
+      "dev": 12345678
+    }
+  ]
+}

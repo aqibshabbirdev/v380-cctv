@@ -1,0 +1,13 @@
+[package]
+name = "v380rs"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread","net","io-util","macros","process","fs","time","sync","signal"] }
+aes = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 2

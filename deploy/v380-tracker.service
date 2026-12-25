@@ -1,0 +1,21 @@
+[Unit]
+Description=V380 motion tracker
+After=v380.service
+Wants=v380.service
+
+[Service]
+Type=simple
+# Replace /path/to/v380-cctv with the folder where you cloned this repo.
+WorkingDirectory=/path/to/v380-cctv
+Environment=V380_BASE=/path/to/v380-cctv
+Environment=V380_PORT=8089
+ExecStartPre=/bin/sleep 6
+ExecStart=/usr/bin/python3 /path/to/v380-cctv/tracker.py
+Nice=19
+Restart=always
+RestartSec=8
+StandardOutput=append:/path/to/v380-cctv/tracker.log
+StandardError=append:/path/to/v380-cctv/tracker.log
+
+[Install]
+WantedBy=default.target
