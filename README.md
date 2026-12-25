@@ -13,7 +13,7 @@ via Tailscale, see below).
 
 <p align="center">
   <a href="docs/reel.mp4"><img src="docs/reel.gif" alt="V380 CCTV demo reel" width="300"></a>
-  <br><sub>Click for the full-quality video.</sub>
+  <br><sub>Click for the full-quality video (with voice-over).</sub>
 </p>
 
 ## Features
