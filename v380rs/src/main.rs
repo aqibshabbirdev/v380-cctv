@@ -19,12 +19,18 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, Mutex};
 use tokio::time::{sleep, timeout, Duration};
 
-/// A camera that says nothing for this long has dropped off the network.
-const SILENT: Duration = Duration::from_secs(15);
-/// A shorter dropout stays inside the running clip; after this the clip is closed.
-const OFFLINE: Duration = Duration::from_secs(60);
+/// How long a camera may take to let us in.
+const CONNECT: Duration = Duration::from_secs(10);
+/// It sends 10 to 20 pictures a second. When nothing comes for this long, a new connection brings
+/// the picture back sooner than waiting for the old one.
+const SILENT: Duration = Duration::from_secs(6);
 /// FLV counts time in 32 bits of ms (49 days), so ffmpeg gets a fresh start before that.
 const MAX_RUN: Duration = Duration::from_secs(40 * 86400);
+
+/// A line in the log, with the local time.
+macro_rules! log {
+    ($($arg:tt)*) => { eprintln!("{} {}", clips::now(), format_args!($($arg)*)) };
+}
 
 type Ctrl = Arc<Mutex<HashMap<String, mpsc::Sender<Vec<u8>>>>>;
 
@@ -43,18 +49,30 @@ struct App {
     port: u16,
     record: bool,
     clip_minutes: u32,
-    /// Cameras whose newest clip is still being written.
+    /// Cameras whose newest part is still being written.
     writing: std::sync::Mutex<HashSet<String>>,
 }
 
 impl App {
-    /// A camera's clips, oldest first, and whether the last one is still being written.
-    fn clips(&self, cam: &str) -> (Vec<PathBuf>, bool) {
-        // list first: a clip that starts after this is not in the list, so it can't be
+    /// Where a camera's clips are.
+    fn rec(&self, cam: &str) -> PathBuf {
+        self.base.join("rec").join(cam)
+    }
+
+    fn clip_secs(&self) -> u32 {
+        self.clip_minutes * 60
+    }
+
+    /// The parts of every clip that is over, and those of the clip being recorded now.
+    fn parts(&self, cam: &str) -> (Vec<Vec<PathBuf>>, Vec<PathBuf>) {
+        let mut all = clips::parts(&self.rec(cam).join("parts"), self.clip_secs());
+        // checked after listing: a part that starts in between is not in the list, so it can't be
         // mistaken for a completed one
-        let list = clips::list(&self.base.join("rec").join(cam));
         let writing = self.writing.lock().unwrap().contains(cam);
-        (list, writing)
+        let now = clips::place(&clips::now(), self.clip_secs()).map(|(slot, _)| slot);
+        let running = all.last_entry().filter(|e| writing || Some(e.key()) >= now.as_ref())
+            .map(|e| e.remove()).unwrap_or_default();
+        (all.into_values().collect(), running)
     }
 }
 
@@ -86,7 +104,7 @@ fn load(base: &PathBuf) -> App {
 
 fn spawn_ffmpeg(app: &App, name: &str) -> Child {
     let web = app.base.join("web").join(name);
-    let rec = app.base.join("rec").join(name);
+    let rec = app.rec(name).join("parts");
     std::fs::create_dir_all(&web).ok();
     std::fs::create_dir_all(&rec).ok();
     let mut cmd = Command::new("nice");
@@ -96,9 +114,12 @@ fn spawn_ffmpeg(app: &App, name: &str) -> Child {
               "-hls_flags", "delete_segments+append_list+omit_endlist"]);
     cmd.arg(web.join("index.m3u8"));
     if app.record {
-        // cut by the clock, so clips start at :00 and :30 whatever the frame rate
-        cmd.args(["-c", "copy", "-f", "segment", "-segment_atclocktime", "1", "-segment_time"]);
-        cmd.arg((app.clip_minutes * 60).to_string());
+        // cut by the clock, so clips start at :00 and :30 whatever the frame rate, but a tenth of a
+        // second late: the clock that names the files lags a few ms, and a name from before the mark
+        // would put the part in the wrong half hour
+        cmd.args(["-c", "copy", "-f", "segment", "-segment_atclocktime", "1",
+                  "-segment_clocktime_offset", "0.1", "-segment_time"]);
+        cmd.arg(app.clip_secs().to_string());
         cmd.args(["-segment_format", "mp4", "-segment_format_options",
                   "movflags=+frag_keyframe+empty_moov+default_base_moof:flush_packets=1",
                   "-strftime", "1", "-reset_timestamps", "1"]);
@@ -108,8 +129,7 @@ fn spawn_ffmpeg(app: &App, name: &str) -> Child {
     cmd.spawn().expect("ffmpeg (install it)")
 }
 
-/// The ffmpeg that turns one camera's frames into the live view and the clips on disk.
-/// It outlives short dropouts, so a Wi-Fi hiccup doesn't cut a clip in two.
+/// The ffmpeg that turns the frames of one connection into the live view and the parts on disk.
 struct Recorder {
     ff: Child,
     stdin: ChildStdin,
@@ -139,7 +159,7 @@ impl Recorder {
         }
     }
 
-    /// Let ffmpeg write out what it still holds and close the clip.
+    /// Let ffmpeg write out what it still holds and close the part.
     async fn stop(mut self, app: &App, name: &str) {
         drop(self.stdin);
         if timeout(Duration::from_secs(20), self.ff.wait()).await.is_err() {
@@ -150,43 +170,41 @@ impl Recorder {
 }
 
 /// Wait for the camera, but not forever: one that loses power never closes the connection.
-async fn answer<T>(work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
-    timeout(SILENT, work).await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+async fn answer<T>(limit: Duration, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    timeout(limit, work).await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+}
+
+/// Log in and open the video stream.
+async fn connect(cam: &Cam) -> io::Result<(TcpStream, proto::Login, proto::StreamInfo)> {
+    let lg = proto::login(&cam.ip, cam.dev, &cam.user, &cam.pass).await?;
+    if lg.result != 1001 {
+        let msg = format!("login refused ({})", lg.result);
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg));
+    }
+    let (stream, info) = proto::open_stream(&cam.ip, cam.dev, lg.ticket, true).await?;
+    Ok((stream, lg, info))
 }
 
 async fn camera_task(app: Arc<App>, cam: Cam, ctrl: Ctrl) {
-    let mut rec: Option<Recorder> = None;
-    let mut last_frame = Instant::now();
+    let mut last_frame: Option<Instant> = None;
+    let mut unreachable = false;
     loop {
-        if last_frame.elapsed() > OFFLINE {
-            if let Some(r) = rec.take() {
-                eprintln!("[{}] offline, clip closed", cam.name);
-                r.stop(&app, &cam.name).await;
-            }
-        }
-        let lg = match answer(proto::login(&cam.ip, cam.dev, &cam.user, &cam.pass)).await {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("[{}] login err: {e}", cam.name);
-                sleep(Duration::from_secs(5)).await;
-                continue;
-            }
-        };
-        if lg.result != 1001 {
-            eprintln!("[{}] login refused ({})", cam.name, lg.result);
-            sleep(Duration::from_secs(10)).await;
-            continue;
-        }
-        let (stream, info) = match answer(proto::open_stream(&cam.ip, cam.dev, lg.ticket, true)).await {
+        let (stream, lg, info) = match answer(CONNECT, connect(&cam)).await {
             Ok(x) => x,
             Err(e) => {
-                eprintln!("[{}] stream err: {e}", cam.name);
-                sleep(Duration::from_secs(5)).await;
+                // once is enough: this can go on for hours
+                if !std::mem::replace(&mut unreachable, true) {
+                    log!("[{}] can't connect: {e}", cam.name);
+                }
+                let refused = e.kind() == io::ErrorKind::PermissionDenied;
+                sleep(Duration::from_secs(if refused { 10 } else { 2 })).await;
                 continue;
             }
         };
-        eprintln!("[{}] live {}x{} dev_ver={} comm_ver={}",
-                  cam.name, info.width, info.height, lg.dev_ver, info.comm_ver);
+        unreachable = false;
+        let gap = last_frame.map(|t| format!(", {} s without a picture", t.elapsed().as_secs()));
+        log!("[{}] live {}x{} dev_ver={} comm_ver={}{}", cam.name, info.width, info.height,
+             lg.dev_ver, info.comm_ver, gap.unwrap_or_default());
         let (mut rd, mut wr) = stream.into_split();
 
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
@@ -203,17 +221,15 @@ async fn camera_task(app: Arc<App>, cam: Cam, ctrl: Ctrl) {
         let decrypt = lg.dev_ver > 30 && info.comm_ver != 21;
         let mut vbuf = Vec::new();
         let mut started = false;
-        if let Some(r) = rec.as_mut() {
-            r.clock.reconnected();
-        }
+        let mut rec: Option<Recorder> = None;
         let why = loop {
             let frame = proto::read_video_frame(&mut rd, &key, decrypt, &mut vbuf, &mut started);
-            let f = match answer(frame).await {
+            let f = match answer(SILENT, frame).await {
                 Ok(Some(f)) => f,
                 Ok(None) => continue,
                 Err(e) => break e,
             };
-            last_frame = Instant::now();
+            last_frame = Some(Instant::now());
             if let Some(params) = flv::param_sets(&f.data) {
                 // same ffmpeg as long as the picture format stays the same
                 let stale = |r: &mut Recorder| r.params != params || r.began.elapsed() > MAX_RUN;
@@ -226,35 +242,43 @@ async fn camera_task(app: Arc<App>, cam: Cam, ctrl: Ctrl) {
             }
             let Some(r) = rec.as_mut() else { continue };
             if r.write(&f).await.is_err() {
-                eprintln!("[{}] ffmpeg stopped, starting it again", cam.name);
+                log!("[{}] ffmpeg stopped, starting it again", cam.name);
                 if let Some(r) = rec.take() {
                     r.stop(&app, &cam.name).await;
                 }
             }
         };
+        log!("[{}] connection lost: {why}", cam.name);
         writer.abort();
         ctrl.lock().await.remove(&cam.name);
-        eprintln!("[{}] stream ended ({why}), retry in 3s", cam.name);
-        sleep(Duration::from_secs(3)).await;
+        if let Some(r) = rec {
+            r.stop(&app, &cam.name).await;
+        }
+        // parts are named by the second, so never two in the same one
+        sleep(Duration::from_secs(1)).await;
     }
 }
 
-/// Rewrite every completed clip as a normal MP4, also those cut off by a crash or power cut.
+/// Make one clip of the parts of every half hour that is over.
 async fn finish_loop(app: Arc<App>) {
-    let mut broken: HashSet<PathBuf> = HashSet::new();
-    loop {
-        for cam in &app.cams {
-            let (mut done, writing) = app.clips(&cam.name);
-            if writing {
-                done.pop();
+    // clips left unfinished by an older version of this app, or when joining failed
+    for cam in &app.cams {
+        let dir = app.rec(&cam.name);
+        std::fs::create_dir_all(dir.join("parts")).ok();
+        for p in clips::list(&dir) {
+            if clips::info(&p).is_some_and(|i| !i.finished) {
+                std::fs::rename(&p, dir.join("parts").join(clips::name(&p))).ok();
             }
-            for p in done {
-                if !broken.contains(&p)
-                    && clips::info(&p).is_some_and(|i| !i.finished)
-                    && !clips::finish(&p).await
-                {
-                    eprintln!("[{}] could not finish {}", cam.name, p.display());
-                    broken.insert(p);
+        }
+    }
+    loop {
+        let mut pause = 2;
+        for cam in &app.cams {
+            for parts in app.parts(&cam.name).0 {
+                if let Err(e) = clips::store(&parts, app.clip_secs(), &app.rec(&cam.name)).await {
+                    log!("[{}] could not join {} parts from {}: {e}",
+                         cam.name, parts.len(), clips::name(&parts[0]));
+                    pause = 60;
                 }
             }
             // copies made by copy_so_far; two hours is long enough to have watched one
@@ -265,18 +289,21 @@ async fn finish_loop(app: Arc<App>) {
                 }
             }
         }
-        sleep(Duration::from_secs(2)).await;
+        sleep(Duration::from_secs(pause)).await;
     }
 }
 
 /// A playable copy of the clip being recorded, as far as it goes. Returns its web path.
 async fn copy_so_far(app: &App, cam: &str) -> Option<String> {
     let cam = &app.cams.iter().find(|c| c.name == cam)?.name;
-    let (mut list, writing) = app.clips(cam);
-    let clip = list.pop().filter(|_| writing)?;
+    let mut parts = Vec::new();
+    for p in app.parts(cam).1 {
+        parts.extend(clips::Part::read(&p).await);
+    }
     let ms = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis();
     let name = format!("so-far-{ms}.mp4");
-    let copied = clips::remux(&clip, &app.base.join("web").join(cam).join(&name)).await;
+    let to = app.base.join("web").join(cam).join(&name);
+    let copied = !parts.is_empty() && clips::join(&parts, app.clip_secs(), &to).await;
     copied.then(|| format!("/{cam}/{name}"))
 }
 
@@ -297,7 +324,7 @@ async fn storage_loop(app: Arc<App>) {
         sleep(Duration::from_secs(120)).await;
         let drive = has_drive().await;
         for cam in &app.cams {
-            let local = app.base.join("rec").join(&cam.name);
+            let local = app.rec(&cam.name);
             if !local.is_dir() {
                 continue;
             }
@@ -305,7 +332,8 @@ async fn storage_loop(app: Arc<App>) {
                 let dst = format!("gdrive:cctv/{}", cam.name);
                 let _ = Command::new("nice").args(["-n", "19"]).arg(&rc)
                     .arg("move").arg(&local).arg(&dst)
-                    .args(["--min-age", "2m", "--transfers", "1", "--no-traverse", "-q"])
+                    // not the parts: they are still needed here
+                    .args(["--max-depth", "1", "--min-age", "2m", "--transfers", "1", "--no-traverse", "-q"])
                     .status().await;
                 let _ = Command::new("nice").args(["-n", "19"]).arg(&rc)
                     .arg("delete").arg(&dst)
@@ -422,7 +450,7 @@ async fn handle(mut sock: TcpStream, app: Arc<App>, ctrl: Ctrl) {
             return;
         }
         body.truncate(clen);
-        let dir = app.base.join("rec").join(cam);
+        let dir = app.rec(cam);
         std::fs::create_dir_all(&dir).ok();
         let ok = std::fs::write(dir.join(&fname), &body).is_ok();
         let body = if ok { "ok" } else { "no" };
@@ -488,7 +516,7 @@ async fn handle(mut sock: TcpStream, app: Arc<App>, ctrl: Ctrl) {
         } else if seg.len() == 3 && seg[0] == "delrec"
             && !seg[1].contains("..") && !seg[2].contains("..")
             && (seg[2].ends_with(".mp4") || seg[2].ends_with(".jpg")) {
-            let f = app.base.join("rec").join(seg[1]).join(seg[2]);
+            let f = app.rec(seg[1]).join(seg[2]);
             std::fs::remove_file(&f).is_ok()
         } else {
             false
@@ -501,41 +529,44 @@ async fn handle(mut sock: TcpStream, app: Arc<App>, ctrl: Ctrl) {
         return;
     }
 
-    // recordings listing API: GET /api/rec/<cam>  -> JSON [{name,size,mtime,secs,live}]
+    // recordings listing API: GET /api/rec/<cam>  -> JSON [{name,size,mtime,secs,missing,live}]
     if let Some(cam) = path.strip_prefix("/api/rec/") {
         if cam.contains("..") || cam.contains('/') {
             let _ = sock.write_all(b"HTTP/1.1 400 Bad\r\nConnection: close\r\n\r\n").await;
             return;
         }
-        let (list, writing) = app.clips(cam);
-        let mut items: Vec<(String, u64, u64, u64, bool)> = Vec::new();
-        let mut add = |p: &Path, secs: Option<u64>, live: bool| {
-            let (Some(name), Ok(m)) = (p.file_name(), p.metadata()) else { return };
-            let mt = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-            let age = || m.created().ok().and_then(|t| t.elapsed().ok()).map_or(0, |d| d.as_secs());
-            items.push((name.to_string_lossy().into(), m.len(), mt.map_or(0, |d| d.as_secs()),
-                        secs.unwrap_or_else(age), live));
+        let mut items: Vec<(String, u64, u64, u64, u64, bool)> = Vec::new();
+        let mut add = |files: &[PathBuf], secs: u64, missing: u64, live: bool| {
+            let all: Vec<_> = files.iter().filter_map(|p| p.metadata().ok()).collect();
+            let (Some(first), Some(last)) = (files.first(), all.last()) else { return };
+            let mt = last.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+            items.push((clips::name(first), all.iter().map(|m| m.len()).sum(),
+                        mt.map_or(0, |d| d.as_secs()), secs, missing, live));
         };
-        for (i, p) in list.iter().enumerate() {
-            // no index = unplayable; a completed clip that is being rewritten is back in a moment
-            let Some(info) = clips::info(p) else { continue };
-            if info.finished && info.secs > 0 {
-                add(p, Some(info.secs), false);
-            } else if !info.finished && writing && i + 1 == list.len() {
-                add(p, None, true);
+        for p in clips::list(&app.rec(cam)) {
+            // no index = unplayable, no length = empty (or still in parts: those could not be joined)
+            if let Some(i) = clips::info(&p).filter(|i| i.secs > 0 || !i.finished) {
+                add(&[p], i.secs, i.missing, false);
             }
         }
-        for e in std::fs::read_dir(app.base.join("rec").join(cam)).into_iter().flatten().flatten() {
+        // the parts of the clip being recorded count as one
+        let running = app.parts(cam).1;
+        if let Some(first) = running.first() {
+            let second = |t: &str| clips::place(t, 24 * 3600).map_or(0, |(_, s)| u64::from(s));
+            let secs = second(&clips::now()).saturating_sub(second(&clips::name(first)));
+            add(&running, secs, 0, true);
+        }
+        for e in std::fs::read_dir(app.rec(cam)).into_iter().flatten().flatten() {
             if e.file_name().to_string_lossy().ends_with(".jpg") {
-                add(&e.path(), Some(0), false);
+                add(&[e.path()], 0, 0, false);
             }
         }
         items.sort_by(|a, b| b.0.cmp(&a.0));
         let mut j = String::from("[");
-        for (i, (n, sz, mt, secs, live)) in items.iter().enumerate() {
+        for (i, (n, sz, mt, secs, missing, live)) in items.iter().enumerate() {
             if i > 0 { j.push(','); }
             j.push_str(&format!(
-                "{{\"name\":\"{n}\",\"size\":{sz},\"mtime\":{mt},\"secs\":{secs},\"live\":{live}}}"));
+                "{{\"name\":\"{n}\",\"size\":{sz},\"mtime\":{mt},\"secs\":{secs},\"missing\":{missing},\"live\":{live}}}"));
         }
         j.push(']');
         let resp = format!(
@@ -665,9 +696,9 @@ async fn main() {
     }
 
     let listener = TcpListener::bind(("0.0.0.0", app.port)).await.expect("bind");
-    eprintln!("v380rs live: http://localhost:{}/   cameras: {}",
-              app.port,
-              app.cams.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", "));
+    log!("v380rs live: http://localhost:{}/   cameras: {}",
+         app.port,
+         app.cams.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", "));
     loop {
         if let Ok((sock, _)) = listener.accept().await {
             let a = app.clone();
@@ -769,6 +800,7 @@ const PAGE: &str = r###"<!doctype html><html lang="en"><head><meta charset=utf-8
  .ptype.photo{background:rgba(245,158,11,.95);color:#111}
  .ptype.live{background:rgba(239,68,68,.95)}
  .pdur{position:absolute;right:8px;bottom:8px;font-size:11px;font-weight:700;background:rgba(0,0,0,.7);padding:3px 8px;border-radius:7px;color:#fff}
+ .pmiss{position:absolute;left:8px;bottom:8px;font-size:11px;font-weight:700;background:rgba(245,158,11,.95);padding:3px 8px;border-radius:7px;color:#111}
  .rinfo{display:flex;align-items:center;justify-content:space-between;padding:10px 12px;gap:6px}
  .rtime{font-size:13.5px;font-weight:700}
  .racts{display:flex;gap:5px}
@@ -909,7 +941,8 @@ async function loadRecs(){
        const card=document.createElement('div');card.className='rcard';
        const thumbInner=img
          ? '<img loading=lazy src="'+u+'">'
-         : '<div class=vtile></div><div class=playo>'+PLAYSVG+'</div><span class=pdur>'+fmtDur(o.it.secs)+(live?' so far':'')+'</span>';
+         : '<div class=vtile></div><div class=playo>'+PLAYSVG+'</div><span class=pdur>'+fmtDur(o.it.secs)+(live?' so far':'')+'</span>'
+          +(o.it.missing>=30?'<span class=pmiss title="The camera or this computer was offline for this long">'+fmtDur(o.it.missing)+' missing</span>':'');
        const type=img?'<span class="ptype photo">PHOTO</span>':live?'<span class="ptype live">&#9679; REC</span>':'<span class=ptype>VIDEO</span>';
        card.innerHTML='<div class=thumb>'+thumbInner+type+'</div>'
          +'<div class=rinfo><span class=rtime>'+fmtTime(tt[0],tt[1])+'</span>'

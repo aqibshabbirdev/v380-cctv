@@ -21,9 +21,12 @@ via Tailscale, see below).
 - **Live view** in the browser (H.264 → HLS, low latency).
 - **PTZ control** — pan, tilt (on cameras that support it).
 - **Camera controls** — IR/white light, day/night mode, image flip, siren.
-- **Auto-recording** — continuous 30-minute clips that start on the hour and half
-  hour, auto-deleted after a few days. A crash or power cut costs only the last
-  few seconds, and you can watch the running clip before it is complete.
+- **Auto-recording** — one 30-minute clip for every half hour, starting on the
+  hour and half hour, auto-deleted after a few days. It stays one clip when the
+  camera drops off the Wi-Fi or the app restarts in between: the last picture
+  stands still until the next one, and the clip shows how many minutes are
+  missing. A crash or power cut costs only the last few seconds, and you can
+  watch the running clip before it is complete.
 - **Recordings gallery** — browse by day, tap a clip to play (full seek bar,
   HTTP range support), download or delete.
 - **Snapshots** — one click saves a still to the server.
@@ -40,7 +43,7 @@ via Tailscale, see below).
 
 - Linux (tested on Ubuntu). Should work on other Linux distros.
 - [Rust](https://rustup.rs/) (to build the app).
-- `ffmpeg` (for HLS live streaming and recording).
+- `ffmpeg` with `ffprobe` (for HLS live streaming and recording).
 - Python 3 + Pillow (only for the optional motion tracker):
   `pip install pillow`
 - A V380 camera on the **same LAN**, with a password set in the V380 app.
@@ -125,7 +128,7 @@ v380rs --clip-minutes 10  # length of each recorded clip (default 30)
 | `v380rs/` | The Rust app: discovery, V380 protocol, PTZ, web server, recording. |
 | `v380rs/src/proto.rs` | V380 LAN protocol (login, AES, stream, media framing). |
 | `v380rs/src/flv.rs` | Passes each frame to ffmpeg with its real capture time. |
-| `v380rs/src/clips.rs` | The recorded clip files. |
+| `v380rs/src/clips.rs` | The recorded files: parts, and the clips made of them. |
 | `v380rs/src/discovery.rs` | UDP camera scan. |
 | `tracker.py` | Optional motion detection. |
 | `v380.py` | Standalone Python reference client for the V380 protocol. |

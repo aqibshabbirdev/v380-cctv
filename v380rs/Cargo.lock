@@ -254,6 +254,7 @@ name = "v380rs"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "libc",
  "serde",
  "serde_json",
  "tokio",

@@ -87,11 +87,6 @@ pub struct Clock {
 }
 
 impl Clock {
-    /// The next frame comes from a new connection: measure the gap on our own clock.
-    pub fn reconnected(&mut self) {
-        self.prev_cam = None;
-    }
-
     pub fn stamp(&mut self, now: f64, cam: u64) -> u32 {
         let mut step = now - self.prev_now;
         if let Some(prev) = self.prev_cam {
@@ -158,15 +153,12 @@ mod tests {
     }
 
     #[test]
-    fn survives_reconnects_and_camera_clock_changes() {
+    fn survives_camera_clock_changes() {
         let mut c = Clock::default();
         run(&mut c, 0.0, 5_000_000, 100.0, 600); // one minute
-        c.reconnected();
-        let end = run(&mut c, 80_000.0, 5_090_000, 100.0, 600); // back 20 s later
-        assert!((f64::from(end) - 140_000.0).abs() < 1000.0, "ended at {end}");
-        let end = run(&mut c, 140_100.0, 1_000, 100.0, 600); // camera clock set back, no reconnect
-        assert!((f64::from(end) - 200_000.0).abs() < 1000.0, "ended at {end}");
-        let end = run(&mut c, 200_200.0, 9_000_000_000, 100.0, 600); // and far forward
-        assert!((f64::from(end) - 260_000.0).abs() < 1000.0, "ended at {end}");
+        let end = run(&mut c, 60_100.0, 1_000, 100.0, 600); // set back
+        assert!((f64::from(end) - 120_000.0).abs() < 1000.0, "ended at {end}");
+        let end = run(&mut c, 120_200.0, 9_000_000_000, 100.0, 600); // and far forward
+        assert!((f64::from(end) - 180_000.0).abs() < 1000.0, "ended at {end}");
     }
 }
