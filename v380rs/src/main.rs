@@ -1,18 +1,30 @@
 //! v380rs — a self-contained V380 camera app: discover, live view, record, control.
 //! Replaces the vendor phone app for day-to-day use. LAN only, no cloud.
+mod clips;
 mod discovery;
+mod flv;
 mod proto;
 mod ptz;
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::process::Command;
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, Mutex};
-use tokio::time::{sleep, Duration};
+use tokio::time::{sleep, timeout, Duration};
+
+/// A camera that says nothing for this long has dropped off the network.
+const SILENT: Duration = Duration::from_secs(15);
+/// A shorter dropout stays inside the running clip; after this the clip is closed.
+const OFFLINE: Duration = Duration::from_secs(60);
+/// FLV counts time in 32 bits of ms (49 days), so ffmpeg gets a fresh start before that.
+const MAX_RUN: Duration = Duration::from_secs(40 * 86400);
 
 type Ctrl = Arc<Mutex<HashMap<String, mpsc::Sender<Vec<u8>>>>>;
 
@@ -30,6 +42,20 @@ struct App {
     cams: Vec<Cam>,
     port: u16,
     record: bool,
+    clip_minutes: u32,
+    /// Cameras whose newest clip is still being written.
+    writing: std::sync::Mutex<HashSet<String>>,
+}
+
+impl App {
+    /// A camera's clips, oldest first, and whether the last one is still being written.
+    fn clips(&self, cam: &str) -> (Vec<PathBuf>, bool) {
+        // list first: a clip that starts after this is not in the list, so it can't be
+        // mistaken for a completed one
+        let list = clips::list(&self.base.join("rec").join(cam));
+        let writing = self.writing.lock().unwrap().contains(cam);
+        (list, writing)
+    }
 }
 
 fn load(base: &PathBuf) -> App {
@@ -48,33 +74,97 @@ fn load(base: &PathBuf) -> App {
             pass: cred["password"].as_str().unwrap_or("").to_string(),
         });
     }
-    App { base: base.clone(), cams, port: 8089, record: true }
+    App {
+        base: base.clone(),
+        cams,
+        port: 8089,
+        record: true,
+        clip_minutes: 30,
+        writing: Default::default(),
+    }
 }
 
-fn spawn_ffmpeg(app: &App, name: &str) -> tokio::process::Child {
+fn spawn_ffmpeg(app: &App, name: &str) -> Child {
     let web = app.base.join("web").join(name);
     let rec = app.base.join("rec").join(name);
     std::fs::create_dir_all(&web).ok();
     std::fs::create_dir_all(&rec).ok();
     let mut cmd = Command::new("nice");
     cmd.args(["-n", "19", "ffmpeg", "-hide_banner", "-loglevel", "error",
-              "-fflags", "nobuffer", "-f", "h264", "-i", "pipe:0",
+              "-analyzeduration", "500000", "-f", "flv", "-i", "pipe:0",
               "-c", "copy", "-f", "hls", "-hls_time", "2", "-hls_list_size", "6",
               "-hls_flags", "delete_segments+append_list+omit_endlist"]);
     cmd.arg(web.join("index.m3u8"));
     if app.record {
-        cmd.args(["-c", "copy", "-f", "segment", "-segment_time", "120",
-                  "-segment_format", "mp4", "-strftime", "1",
-                  "-reset_timestamps", "1"]);
+        // cut by the clock, so clips start at :00 and :30 whatever the frame rate
+        cmd.args(["-c", "copy", "-f", "segment", "-segment_atclocktime", "1", "-segment_time"]);
+        cmd.arg((app.clip_minutes * 60).to_string());
+        cmd.args(["-segment_format", "mp4", "-segment_format_options",
+                  "movflags=+frag_keyframe+empty_moov+default_base_moof:flush_packets=1",
+                  "-strftime", "1", "-reset_timestamps", "1"]);
         cmd.arg(rec.join("%Y-%m-%d_%H-%M-%S.mp4"));
     }
     cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
     cmd.spawn().expect("ffmpeg (install it)")
 }
 
+/// The ffmpeg that turns one camera's frames into the live view and the clips on disk.
+/// It outlives short dropouts, so a Wi-Fi hiccup doesn't cut a clip in two.
+struct Recorder {
+    ff: Child,
+    stdin: ChildStdin,
+    params: (Vec<u8>, Vec<u8>),
+    clock: flv::Clock,
+    began: Instant,
+}
+
+impl Recorder {
+    async fn start(app: &App, name: &str, params: (Vec<u8>, Vec<u8>)) -> Recorder {
+        if app.record {
+            app.writing.lock().unwrap().insert(name.to_string());
+        }
+        let mut ff = spawn_ffmpeg(app, name);
+        let mut stdin = ff.stdin.take().unwrap();
+        // a failure here shows up again on the first frame
+        let _ = stdin.write_all(&flv::HEADER).await;
+        let _ = stdin.write_all(&flv::config_tag(&params.0, &params.1)).await;
+        Recorder { ff, stdin, params, clock: flv::Clock::default(), began: Instant::now() }
+    }
+
+    async fn write(&mut self, f: &proto::Frame) -> io::Result<()> {
+        let now = self.began.elapsed().as_secs_f64() * 1000.0;
+        match flv::frame_tag(self.clock.stamp(now, f.cam_ms), &f.data) {
+            Some(tag) => self.stdin.write_all(&tag).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Let ffmpeg write out what it still holds and close the clip.
+    async fn stop(mut self, app: &App, name: &str) {
+        drop(self.stdin);
+        if timeout(Duration::from_secs(20), self.ff.wait()).await.is_err() {
+            let _ = self.ff.kill().await;
+        }
+        app.writing.lock().unwrap().remove(name);
+    }
+}
+
+/// Wait for the camera, but not forever: one that loses power never closes the connection.
+async fn answer<T>(work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    timeout(SILENT, work).await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+}
+
 async fn camera_task(app: Arc<App>, cam: Cam, ctrl: Ctrl) {
+    let mut rec: Option<Recorder> = None;
+    let mut last_frame = Instant::now();
     loop {
-        let lg = match proto::login(&cam.ip, cam.dev, &cam.user, &cam.pass).await {
+        if last_frame.elapsed() > OFFLINE {
+            if let Some(r) = rec.take() {
+                eprintln!("[{}] offline, clip closed", cam.name);
+                r.stop(&app, &cam.name).await;
+            }
+        }
+        let lg = match answer(proto::login(&cam.ip, cam.dev, &cam.user, &cam.pass)).await {
             Ok(l) => l,
             Err(e) => {
                 eprintln!("[{}] login err: {e}", cam.name);
@@ -87,7 +177,7 @@ async fn camera_task(app: Arc<App>, cam: Cam, ctrl: Ctrl) {
             sleep(Duration::from_secs(10)).await;
             continue;
         }
-        let (stream, info) = match proto::open_stream(&cam.ip, cam.dev, lg.ticket, true).await {
+        let (stream, info) = match answer(proto::open_stream(&cam.ip, cam.dev, lg.ticket, true)).await {
             Ok(x) => x,
             Err(e) => {
                 eprintln!("[{}] stream err: {e}", cam.name);
@@ -109,29 +199,85 @@ async fn camera_task(app: Arc<App>, cam: Cam, ctrl: Ctrl) {
             }
         });
 
-        let mut ff = spawn_ffmpeg(&app, &cam.name);
-        let mut stdin = ff.stdin.take().unwrap();
         let key = proto::media_key(lg.ticket);
         let decrypt = lg.dev_ver > 30 && info.comm_ver != 21;
         let mut vbuf = Vec::new();
         let mut started = false;
-        loop {
-            match proto::read_video_frame(&mut rd, &key, decrypt, &mut vbuf, &mut started).await {
-                Ok(Some(f)) => {
-                    if stdin.write_all(&f).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(None) => {}
-                Err(_) => break,
-            }
+        if let Some(r) = rec.as_mut() {
+            r.clock.reconnected();
         }
+        let why = loop {
+            let frame = proto::read_video_frame(&mut rd, &key, decrypt, &mut vbuf, &mut started);
+            let f = match answer(frame).await {
+                Ok(Some(f)) => f,
+                Ok(None) => continue,
+                Err(e) => break e,
+            };
+            last_frame = Instant::now();
+            if let Some(params) = flv::param_sets(&f.data) {
+                // same ffmpeg as long as the picture format stays the same
+                let stale = |r: &mut Recorder| r.params != params || r.began.elapsed() > MAX_RUN;
+                if let Some(r) = rec.take_if(stale) {
+                    r.stop(&app, &cam.name).await;
+                }
+                if rec.is_none() {
+                    rec = Some(Recorder::start(&app, &cam.name, params).await);
+                }
+            }
+            let Some(r) = rec.as_mut() else { continue };
+            if r.write(&f).await.is_err() {
+                eprintln!("[{}] ffmpeg stopped, starting it again", cam.name);
+                if let Some(r) = rec.take() {
+                    r.stop(&app, &cam.name).await;
+                }
+            }
+        };
         writer.abort();
         ctrl.lock().await.remove(&cam.name);
-        let _ = ff.kill().await;
-        eprintln!("[{}] stream ended, retry in 3s", cam.name);
+        eprintln!("[{}] stream ended ({why}), retry in 3s", cam.name);
         sleep(Duration::from_secs(3)).await;
     }
+}
+
+/// Rewrite every completed clip as a normal MP4, also those cut off by a crash or power cut.
+async fn finish_loop(app: Arc<App>) {
+    let mut broken: HashSet<PathBuf> = HashSet::new();
+    loop {
+        for cam in &app.cams {
+            let (mut done, writing) = app.clips(&cam.name);
+            if writing {
+                done.pop();
+            }
+            for p in done {
+                if !broken.contains(&p)
+                    && clips::info(&p).is_some_and(|i| !i.finished)
+                    && !clips::finish(&p).await
+                {
+                    eprintln!("[{}] could not finish {}", cam.name, p.display());
+                    broken.insert(p);
+                }
+            }
+            // copies made by copy_so_far; two hours is long enough to have watched one
+            for p in clips::list(&app.base.join("web").join(&cam.name)) {
+                let age = p.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+                if age.is_some_and(|a| a.as_secs() > 7200) {
+                    std::fs::remove_file(&p).ok();
+                }
+            }
+        }
+        sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// A playable copy of the clip being recorded, as far as it goes. Returns its web path.
+async fn copy_so_far(app: &App, cam: &str) -> Option<String> {
+    let cam = &app.cams.iter().find(|c| c.name == cam)?.name;
+    let (mut list, writing) = app.clips(cam);
+    let clip = list.pop().filter(|_| writing)?;
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis();
+    let name = format!("so-far-{ms}.mp4");
+    let copied = clips::remux(&clip, &app.base.join("web").join(cam).join(&name)).await;
+    copied.then(|| format!("/{cam}/{name}"))
 }
 
 fn rclone_path() -> String {
@@ -187,25 +333,6 @@ async fn send_ctrl(ctrl: &Ctrl, cam: &str, bytes: Vec<u8>) -> bool {
     } else {
         false
     }
-}
-
-/// A playable mp4 has a `moov` atom. A segment orphaned by a restart/crash
-/// (ffmpeg killed before finalizing) has none, so it won't play — detect it
-/// cheaply by scanning the tail (plain mp4 writes moov at the end).
-fn mp4_playable(path: &std::path::Path, size: u64) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut f) = std::fs::File::open(path) else { return false };
-    let has = |b: &[u8]| b.windows(4).any(|w| w == b"moov");
-    // head: faststart writes moov near the front
-    let head_len = 65_536usize.min(size as usize);
-    let mut head = vec![0u8; head_len];
-    if f.read_exact(&mut head).is_ok() && has(&head) { return true; }
-    // tail: plain mp4 writes moov at the end
-    let window: u64 = 2_097_152.min(size);
-    if size > window && f.seek(SeekFrom::Start(size - window)).is_err() { return false; }
-    let mut tail = Vec::new();
-    if f.read_to_end(&mut tail).is_err() { return false; }
-    has(&tail)
 }
 
 fn ctype(path: &str) -> &'static str {
@@ -305,6 +432,15 @@ async fn handle(mut sock: TcpStream, app: Arc<App>, ctrl: Ctrl) {
         return;
     }
 
+    // watch the clip that is still being recorded: POST /now/<cam> -> path of a copy of it so far
+    if let Some(cam) = path.strip_prefix("/now/").filter(|_| method == "POST") {
+        let body = copy_so_far(&app, cam).await.unwrap_or_else(|| "no".into());
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+        let _ = sock.write_all(resp.as_bytes()).await;
+        return;
+    }
+
     // control endpoints
     if method == "POST" {
         let seg: Vec<&str> = path.trim_matches('/').split('/').collect();
@@ -365,46 +501,41 @@ async fn handle(mut sock: TcpStream, app: Arc<App>, ctrl: Ctrl) {
         return;
     }
 
-    // recordings listing API: GET /api/rec/<cam>  -> JSON [{name,size,mtime}]
+    // recordings listing API: GET /api/rec/<cam>  -> JSON [{name,size,mtime,secs,live}]
     if let Some(cam) = path.strip_prefix("/api/rec/") {
         if cam.contains("..") || cam.contains('/') {
             let _ = sock.write_all(b"HTTP/1.1 400 Bad\r\nConnection: close\r\n\r\n").await;
             return;
         }
-        let dir = app.base.join("rec").join(cam);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let mut items: Vec<(String, u64, u64)> = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                let is_vid = name.ends_with(".mp4");
-                let is_img = name.ends_with(".jpg");
-                if !is_vid && !is_img {
-                    continue;
-                }
-                if let Ok(m) = e.metadata() {
-                    if is_vid && m.len() < 20000 {
-                        continue; // skip tiny/incomplete video segments
-                    }
-                    let mt = m.modified().ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs()).unwrap_or(0);
-                    if is_vid && now.saturating_sub(mt) < 15 {
-                        continue; // skip the clip still being recorded (not finalized yet)
-                    }
-                    if is_vid && !mp4_playable(&e.path(), m.len()) {
-                        continue; // skip clips orphaned by a restart/crash (no moov = unplayable)
-                    }
-                    items.push((name, m.len(), mt));
-                }
+        let (list, writing) = app.clips(cam);
+        let mut items: Vec<(String, u64, u64, u64, bool)> = Vec::new();
+        let mut add = |p: &Path, secs: Option<u64>, live: bool| {
+            let (Some(name), Ok(m)) = (p.file_name(), p.metadata()) else { return };
+            let mt = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+            let age = || m.created().ok().and_then(|t| t.elapsed().ok()).map_or(0, |d| d.as_secs());
+            items.push((name.to_string_lossy().into(), m.len(), mt.map_or(0, |d| d.as_secs()),
+                        secs.unwrap_or_else(age), live));
+        };
+        for (i, p) in list.iter().enumerate() {
+            // no index = unplayable; a completed clip that is being rewritten is back in a moment
+            let Some(info) = clips::info(p) else { continue };
+            if info.finished && info.secs > 0 {
+                add(p, Some(info.secs), false);
+            } else if !info.finished && writing && i + 1 == list.len() {
+                add(p, None, true);
+            }
+        }
+        for e in std::fs::read_dir(app.base.join("rec").join(cam)).into_iter().flatten().flatten() {
+            if e.file_name().to_string_lossy().ends_with(".jpg") {
+                add(&e.path(), Some(0), false);
             }
         }
         items.sort_by(|a, b| b.0.cmp(&a.0));
         let mut j = String::from("[");
-        for (i, (n, sz, mt)) in items.iter().enumerate() {
+        for (i, (n, sz, mt, secs, live)) in items.iter().enumerate() {
             if i > 0 { j.push(','); }
-            j.push_str(&format!("{{\"name\":\"{}\",\"size\":{},\"mtime\":{}}}", n, sz, mt));
+            j.push_str(&format!(
+                "{{\"name\":\"{n}\",\"size\":{sz},\"mtime\":{mt},\"secs\":{secs},\"live\":{live}}}"));
         }
         j.push(']');
         let resp = format!(
@@ -429,37 +560,51 @@ async fn handle(mut sock: TcpStream, app: Arc<App>, ctrl: Ctrl) {
     // optional byte-range (needed for video seeking)
     let range = head.lines()
         .find(|l| l.to_ascii_lowercase().starts_with("range:"))
-        .and_then(|l| l.split('=').nth(1))
-        .map(|s| s.trim().to_string());
-    match tokio::fs::read(&file).await {
-        Ok(data) => {
-            let total = data.len();
-            if let Some(r) = range {
-                let mut p = r.split('-');
-                let start: usize = p.next().unwrap_or("").trim().parse().unwrap_or(0);
-                let end: usize = p.next().unwrap_or("").trim().parse()
-                    .unwrap_or(total.saturating_sub(1))
-                    .min(total.saturating_sub(1));
-                if total > 0 && start <= end && start < total {
-                    let slice = &data[start..=end];
-                    let hdr = format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
-                        ctype(rel), start, end, total, slice.len());
-                    let _ = sock.write_all(hdr.as_bytes()).await;
-                    let _ = sock.write_all(slice).await;
-                    return;
-                }
-            }
-            let hdr = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
-                ctype(rel), total);
-            let _ = sock.write_all(hdr.as_bytes()).await;
-            let _ = sock.write_all(&data).await;
-        }
-        Err(_) => {
-            let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n").await;
-        }
+        .and_then(|l| l.split_once('='))
+        .map(|(_, r)| r.trim());
+    if send_file(&mut sock, &file, ctype(rel), range).await.is_err() {
+        let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n").await;
     }
+}
+
+/// First and last byte of a "0-499", "500-" or "-500" range. None if it lies outside the file.
+fn byte_range(r: &str, total: u64) -> Option<(u64, u64)> {
+    let (a, b) = r.split_once('-')?;
+    let last = total.checked_sub(1)?;
+    let (start, end) = match (a.trim().parse::<u64>(), b.trim().parse::<u64>()) {
+        (Ok(s), Ok(e)) => (s, e.min(last)),
+        (Ok(s), Err(_)) => (s, last),
+        (Err(_), Ok(n)) => (total.saturating_sub(n), last),
+        _ => return None,
+    };
+    (start <= end).then_some((start, end))
+}
+
+/// Send a file, or the part of it asked for, without loading it: a clip can be 150 MB.
+/// Errors only if the file can't be opened, i.e. before anything was sent.
+async fn send_file(sock: &mut TcpStream, file: &Path, ctype: &str, range: Option<&str>) -> io::Result<()> {
+    let mut f = tokio::fs::File::open(file).await?;
+    let meta = f.metadata().await?;
+    if !meta.is_file() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let total = meta.len();
+    let (status, extra, start, len) = match range.map(|r| byte_range(r, total)) {
+        None => ("200 OK", String::new(), 0, total),
+        Some(Some((a, b))) => ("206 Partial Content",
+                               format!("Content-Range: bytes {a}-{b}/{total}\r\n"), a, b - a + 1),
+        Some(None) => ("416 Range Not Satisfiable",
+                       format!("Content-Range: bytes */{total}\r\n"), 0, 0),
+    };
+    f.seek(io::SeekFrom::Start(start)).await?;
+    let hdr = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nAccept-Ranges: bytes\r\n{extra}Content-Length: {len}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+    // from here on an error only means the viewer closed the connection
+    if sock.write_all(hdr.as_bytes()).await.is_ok() {
+        let mut part = tokio::io::BufReader::with_capacity(256 * 1024, f.take(len));
+        let _ = tokio::io::copy_buf(&mut part, sock).await;
+    }
+    Ok(())
 }
 
 fn write_page(app: &App) {
@@ -500,6 +645,11 @@ async fn main() {
     if args.iter().any(|a| a == "--no-record") {
         app.record = false;
     }
+    if let Some(i) = args.iter().position(|a| a == "--clip-minutes") {
+        if let Some(m) = args.get(i + 1).and_then(|m| m.parse().ok()).filter(|m| (1..=1440).contains(m)) {
+            app.clip_minutes = m;
+        }
+    }
     write_page(&app);
     let app = Arc::new(app);
     let ctrl: Ctrl = Arc::new(Mutex::new(HashMap::new()));
@@ -511,6 +661,7 @@ async fn main() {
     }
     if app.record {
         tokio::spawn(storage_loop(app.clone()));
+        tokio::spawn(finish_loop(app.clone()));
     }
 
     let listener = TcpListener::bind(("0.0.0.0", app.port)).await.expect("bind");
@@ -616,9 +767,12 @@ const PAGE: &str = r###"<!doctype html><html lang="en"><head><meta charset=utf-8
  .thumb:hover .playo svg{transform:scale(1.08)}
  .ptype{position:absolute;top:8px;left:8px;font-size:10px;font-weight:800;letter-spacing:.4px;background:rgba(0,0,0,.6);padding:3px 8px;border-radius:7px;color:#fff}
  .ptype.photo{background:rgba(245,158,11,.95);color:#111}
+ .ptype.live{background:rgba(239,68,68,.95)}
+ .pdur{position:absolute;right:8px;bottom:8px;font-size:11px;font-weight:700;background:rgba(0,0,0,.7);padding:3px 8px;border-radius:7px;color:#fff}
  .rinfo{display:flex;align-items:center;justify-content:space-between;padding:10px 12px;gap:6px}
  .rtime{font-size:13.5px;font-weight:700}
  .racts{display:flex;gap:5px}
+ .rnow{font-size:12px;font-weight:600;color:#fca5a5;line-height:30px}
  .racts a,.racts button{display:grid;place-items:center;width:30px;height:30px;border:1px solid var(--line);background:var(--panel2);color:var(--ink);border-radius:8px;font-size:13px;cursor:pointer;text-decoration:none}
  .racts a:hover{border-color:var(--acc);background:var(--acc);color:#fff}
  .racts .del:hover{border-color:var(--danger);background:var(--danger);color:#fff}
@@ -720,9 +874,12 @@ modal.onclick=e=>{if(e.target===modal)closeModal();};
 function fmtSize(b){return b>1048576?(b/1048576).toFixed(1)+' MB':(b/1024).toFixed(0)+' KB';}
 function isImg(n){return /\.(jpg|jpeg|png)$/i.test(n);}
 function parseName(n){const m=n.match(/(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})/);return m?{day:m[1],hour:m[2],time:m[2]+':'+m[3]+':'+m[4]}:{day:'?',hour:'?',time:n};}
-function play(cam,name){const u='/rec/'+cam+'/'+name;if(isImg(name)){mimg.src=u;mimg.style.display='';mvid.style.display='none';}else{mvid.src=u;mvid.style.display='';mimg.style.display='none';}modal.classList.add('on');}
+function play(cam,name){show('/rec/'+cam+'/'+name);}
+function playNow(cam){note('Opening\u2026');fetch('/now/'+cam,{method:'POST'}).then(r=>r.text()).then(u=>{if(u[0]==='/')show(u);else note('Just started, try again in a moment');}).catch(()=>note('Failed'));}
+function show(u){if(isImg(u)){mimg.src=u;mimg.style.display='';mvid.style.display='none';}else{mvid.src=u;mvid.style.display='';mimg.style.display='none';}modal.classList.add('on');}
 function delClip(cam,name,el){if(!confirm('Delete this clip?\n'+name))return;fetch('/delrec/'+cam+'/'+name,{method:'POST'}).then(r=>r.text()).then(t=>{if(t==='ok'){el.remove();note('Deleted');}else note('Delete failed');});}
 function fmtTime(hh,mm){let h=+hh;const ap=h<12?'AM':'PM';h=h%12;if(h===0)h=12;return h+':'+mm+' '+ap;}
+function fmtDur(s){const m=Math.round(s/60);if(m<1)return Math.round(s)+' sec';return m<60?m+' min':Math.floor(m/60)+' h'+(m%60?' '+m%60+' min':'');}
 function dayLabel(day){const d=new Date(day+'T00:00:00'),t=new Date();t.setHours(0,0,0,0);const diff=Math.round((t-d)/86400000);if(diff===0)return 'Today';if(diff===1)return 'Yesterday';return d.toLocaleDateString(undefined,{weekday:'short',day:'numeric',month:'short'});}
 const PLAYSVG='<svg viewBox="0 0 24 24"><circle cx=12 cy=12 r=12 fill="rgba(0,0,0,.45)"/><path d="M10 8l6 4-6 4z" fill="#fff"/></svg>';
 async function loadRecs(){
@@ -745,20 +902,22 @@ async function loadRecs(){
    const grid=document.createElement('div');grid.className='grid';
    function renderDay(day){
      grid.innerHTML='';
-     const items=byDay[day].slice().sort((a,b)=>a.it.name<b.it.name?1:-1);
+     const items=byDay[day].slice().sort((a,b)=>(b.it.live-a.it.live)||(a.p.time<b.p.time?1:-1));
      hint.textContent=items.length+' item'+(items.length>1?'s':'')+' \u2014 tap any to watch';
      for(const o of items){
-       const img=isImg(o.it.name),tt=o.p.time.split(':'),u='/rec/'+c+'/'+o.it.name;
+       const img=isImg(o.it.name),live=o.it.live,tt=o.p.time.split(':'),u='/rec/'+c+'/'+o.it.name;
        const card=document.createElement('div');card.className='rcard';
        const thumbInner=img
          ? '<img loading=lazy src="'+u+'">'
-         : '<div class=vtile></div><div class=playo>'+PLAYSVG+'</div>';
-       card.innerHTML='<div class=thumb>'+thumbInner+'<span class="ptype'+(img?' photo':'')+'">'+(img?'PHOTO':'VIDEO')+'</span></div>'
+         : '<div class=vtile></div><div class=playo>'+PLAYSVG+'</div><span class=pdur>'+fmtDur(o.it.secs)+(live?' so far':'')+'</span>';
+       const type=img?'<span class="ptype photo">PHOTO</span>':live?'<span class="ptype live">&#9679; REC</span>':'<span class=ptype>VIDEO</span>';
+       card.innerHTML='<div class=thumb>'+thumbInner+type+'</div>'
          +'<div class=rinfo><span class=rtime>'+fmtTime(tt[0],tt[1])+'</span>'
-         +'<span class=racts><a href="'+u+'" download title=Save>&#8681;</a>'
-         +'<button class=del title=Delete>&#128465;</button></span></div>';
-       card.querySelector('.thumb').onclick=()=>play(c,o.it.name);
-       card.querySelector('.del').onclick=e=>{e.stopPropagation();delClip(c,o.it.name,card);};
+         +(live?'<span class=rnow>Recording</span></div>'
+         :'<span class=racts><a href="'+u+'" download title=Save>&#8681;</a>'
+         +'<button class=del title=Delete>&#128465;</button></span></div>');
+       card.querySelector('.thumb').onclick=()=>live?playNow(c):play(c,o.it.name);
+       if(!live)card.querySelector('.del').onclick=e=>{e.stopPropagation();delClip(c,o.it.name,card);};
        grid.appendChild(card);
      }
    }

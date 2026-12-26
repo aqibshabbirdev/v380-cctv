@@ -21,7 +21,9 @@ via Tailscale, see below).
 - **Live view** in the browser (H.264 → HLS, low latency).
 - **PTZ control** — pan, tilt (on cameras that support it).
 - **Camera controls** — IR/white light, day/night mode, image flip, siren.
-- **Auto-recording** — continuous 2-minute clips, auto-deleted after a few days.
+- **Auto-recording** — continuous 30-minute clips that start on the hour and half
+  hour, auto-deleted after a few days. A crash or power cut costs only the last
+  few seconds, and you can watch the running clip before it is complete.
 - **Recordings gallery** — browse by day, tap a clip to play (full seek bar,
   HTTP range support), download or delete.
 - **Snapshots** — one click saves a still to the server.
@@ -110,6 +112,7 @@ a third-party server.
 v380rs discover         # scan the LAN and print cameras (device id, ip, mac)
 v380rs --port 8089      # serve the web UI on this port (default 8089)
 v380rs --no-record      # live view only, don't record to disk
+v380rs --clip-minutes 10  # length of each recorded clip (default 30)
 ```
 
 `V380_BASE` (env var) sets the working folder where `cameras.json`, `rec/` and
@@ -121,6 +124,8 @@ v380rs --no-record      # live view only, don't record to disk
 |------|-----------|
 | `v380rs/` | The Rust app: discovery, V380 protocol, PTZ, web server, recording. |
 | `v380rs/src/proto.rs` | V380 LAN protocol (login, AES, stream, media framing). |
+| `v380rs/src/flv.rs` | Passes each frame to ffmpeg with its real capture time. |
+| `v380rs/src/clips.rs` | The recorded clip files. |
 | `v380rs/src/discovery.rs` | UDP camera scan. |
 | `tracker.py` | Optional motion detection. |
 | `v380.py` | Standalone Python reference client for the V380 protocol. |

@@ -116,15 +116,21 @@ pub async fn open_stream(ip: &str, dev: u32, ticket: u32, hi: bool) -> io::Resul
     Ok((s, info))
 }
 
-/// Read one assembled video frame (Annex-B) from the stream, or None to skip.
-/// Returns decoded Annex-B bytes ready to feed a decoder/muxer.
+/// One video frame: decoded Annex-B bytes, and when the camera filmed it.
+pub struct Frame {
+    pub data: Vec<u8>,
+    /// The camera's own clock, in ms. It may be hours off; only the differences matter.
+    pub cam_ms: u64,
+}
+
+/// Read one assembled video frame from the stream, or None to skip.
 pub async fn read_video_frame<R: AsyncReadExt + Unpin>(
     rd: &mut R,
     media_key: &[u8; 16],
     decrypt: bool,
     vbuf: &mut Vec<u8>,
     started: &mut bool,
-) -> io::Result<Option<Vec<u8>>> {
+) -> io::Result<Option<Frame>> {
     let mut hd = [0u8; 12];
     rd.read_exact(&mut hd).await?;
     if hd[0] != 0x7f {
@@ -154,7 +160,9 @@ pub async fn read_video_frame<R: AsyncReadExt + Unpin>(
     if frame.len() <= 16 {
         return Ok(None);
     }
-    let mut payload = frame[16..].to_vec(); // drop 16-byte inner header
+    // 16-byte inner header: counters, then the capture time
+    let cam_ms = u64::from_le_bytes(frame[8..16].try_into().unwrap());
+    let mut payload = frame[16..].to_vec();
     if decrypt {
         let mut off = 0usize;
         while off + 64 <= payload.len() {
@@ -175,7 +183,7 @@ pub async fn read_video_frame<R: AsyncReadExt + Unpin>(
     if !*started {
         return Ok(None);
     }
-    Ok(Some(payload[i..].to_vec()))
+    Ok(Some(Frame { data: payload[i..].to_vec(), cam_ms }))
 }
 
 pub fn media_key(ticket: u32) -> [u8; 16] {
