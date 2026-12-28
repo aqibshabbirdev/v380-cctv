@@ -72,6 +72,9 @@ chmod 600 cameras.json          # keep your password private
 
 Then open **http://localhost:8089/** in your browser.
 
+More cameras can be added from the page itself: **+ Add camera** scans your Wi-Fi,
+checks the password with the camera and saves it in `cameras.json`.
+
 ### cameras.json
 
 ```json

@@ -88,11 +88,17 @@ def run(cam):
 
 
 def main():
-    cams = json.load(open(os.path.join(HERE, "cameras.json")))["cameras"]
-    for c in cams:
-        threading.Thread(target=run, args=(c["name"],), daemon=True).start()
-    while True:
-        time.sleep(1)
+    watched = set()
+    while True:   # read again and again: cameras can be added while this runs
+        try:
+            cams = json.load(open(os.path.join(HERE, "cameras.json")))["cameras"]
+        except (OSError, ValueError, KeyError):
+            cams = []
+        for c in cams:
+            if c["name"] not in watched:
+                watched.add(c["name"])
+                threading.Thread(target=run, args=(c["name"],), daemon=True).start()
+        time.sleep(5)
 
 
 if __name__ == "__main__":

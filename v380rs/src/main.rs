@@ -45,7 +45,8 @@ struct Cam {
 
 struct App {
     base: PathBuf,
-    cams: Vec<Cam>,
+    /// Grows when a camera is added from the web page.
+    cams: std::sync::RwLock<Vec<Cam>>,
     port: u16,
     record: bool,
     clip_minutes: u32,
@@ -54,6 +55,10 @@ struct App {
 }
 
 impl App {
+    fn cams(&self) -> Vec<Cam> {
+        self.cams.read().unwrap().clone()
+    }
+
     /// Where a camera's clips are.
     fn rec(&self, cam: &str) -> PathBuf {
         self.base.join("rec").join(cam)
@@ -94,7 +99,7 @@ fn load(base: &PathBuf) -> App {
     }
     App {
         base: base.clone(),
-        cams,
+        cams: cams.into(),
         port: 8089,
         record: true,
         clip_minutes: 30,
@@ -262,7 +267,7 @@ async fn camera_task(app: Arc<App>, cam: Cam, ctrl: Ctrl) {
 /// Make one clip of the parts of every half hour that is over.
 async fn finish_loop(app: Arc<App>) {
     // clips left unfinished by an older version of this app, or when joining failed
-    for cam in &app.cams {
+    for cam in &app.cams() {
         let dir = app.rec(&cam.name);
         std::fs::create_dir_all(dir.join("parts")).ok();
         for p in clips::list(&dir) {
@@ -273,7 +278,7 @@ async fn finish_loop(app: Arc<App>) {
     }
     loop {
         let mut pause = 2;
-        for cam in &app.cams {
+        for cam in &app.cams() {
             for parts in app.parts(&cam.name).0 {
                 if let Err(e) = clips::store(&parts, app.clip_secs(), &app.rec(&cam.name)).await {
                     log!("[{}] could not join {} parts from {}: {e}",
@@ -295,7 +300,7 @@ async fn finish_loop(app: Arc<App>) {
 
 /// A playable copy of the clip being recorded, as far as it goes. Returns its web path.
 async fn copy_so_far(app: &App, cam: &str) -> Option<String> {
-    let cam = &app.cams.iter().find(|c| c.name == cam)?.name;
+    let cam = &app.cams().into_iter().find(|c| c.name == cam)?.name;
     let mut parts = Vec::new();
     for p in app.parts(cam).1 {
         parts.extend(clips::Part::read(&p).await);
@@ -323,7 +328,7 @@ async fn storage_loop(app: Arc<App>) {
     loop {
         sleep(Duration::from_secs(120)).await;
         let drive = has_drive().await;
-        for cam in &app.cams {
+        for cam in &app.cams() {
             let local = app.rec(&cam.name);
             if !local.is_dir() {
                 continue;
@@ -383,6 +388,91 @@ fn ctype(path: &str) -> &'static str {
     }
 }
 
+/// The body of a request whose head (and maybe more) is in `buf`. None if empty, too long or cut off.
+async fn read_body(sock: &mut TcpStream, buf: &[u8], max: usize) -> Option<Vec<u8>> {
+    let hend = buf.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+    let head = String::from_utf8_lossy(&buf[..hend]);
+    let clen: usize = head.lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+        .and_then(|l| l.split(':').nth(1))
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|n| (1..=max).contains(n))?;
+    let mut body = buf[hend..].to_vec();
+    let mut tmp = [0u8; 8192];
+    while body.len() < clen {
+        match sock.read(&mut tmp).await {
+            Ok(n) if n > 0 => body.extend_from_slice(&tmp[..n]),
+            _ => return None,
+        }
+    }
+    body.truncate(clen);
+    Some(body)
+}
+
+async fn send_json(sock: &mut TcpStream, v: &serde_json::Value) {
+    let j = v.to_string();
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{}",
+        j.len(), j);
+    let _ = sock.write_all(resp.as_bytes()).await;
+}
+
+/// Check the password with the camera, save it in cameras.json and start watching it.
+/// The address comes from a scan, never from the request.
+async fn add_camera(app: &Arc<App>, ctrl: &Ctrl, req: &serde_json::Value) -> Result<String, String> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::const_new(());
+    let _one = ONE_AT_A_TIME.lock().await;
+    let text = |k: &str| req[k].as_str().unwrap_or("").to_string();
+    let name = text("name").trim().replace(' ', "-");
+    if name.is_empty() || name.len() > 24
+        || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err("Name: use up to 24 English letters, numbers, - or _".into());
+    }
+    // a folder that is already there may hold recordings, and old files in it would get deleted
+    let taken = app.cams().iter().any(|c| c.name.eq_ignore_ascii_case(&name));
+    if taken || ["rec", "api"].contains(&name.as_str())
+        || app.rec(&name).exists() || app.base.join("web").join(&name).exists() {
+        return Err("This name is already used, choose another".into());
+    }
+    let dev = req["dev"].as_u64().and_then(|d| u32::try_from(d).ok()).unwrap_or(0);
+    if app.cams().iter().any(|c| c.dev == dev) {
+        return Err("This camera is already added".into());
+    }
+    let found = discovery::discover(2500).await.map_err(|e| format!("Scan failed: {e}"))?;
+    let ip = found.into_iter().find(|f| f.dev == dev).map(|f| f.ip)
+        .ok_or("The camera did not answer, scan again")?;
+    let cam = Cam { name: name.clone(), ip, dev, user: text("user"), pass: text("password") };
+    let login = answer(CONNECT, proto::login(&cam.ip, dev, &cam.user, &cam.pass)).await
+        .map_err(|e| format!("Could not connect to the camera: {e}"))?;
+    if login.result != 1001 {
+        return Err(format!("The camera refused this username or password (code {})", login.result));
+    }
+    save_camera(&app.base, &cam).map_err(|e| format!("Could not save cameras.json: {e}"))?;
+    app.cams.write().unwrap().push(cam.clone());
+    write_page(app);
+    log!("[{name}] added");
+    tokio::spawn(camera_task(app.clone(), cam, ctrl.clone()));
+    Ok(name)
+}
+
+/// Written to a new file first, so a crash can't leave half a cameras.json.
+fn save_camera(base: &Path, cam: &Cam) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let (file, new) = (base.join("cameras.json"), base.join("cameras.json.new"));
+    let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "unexpected content");
+    let top = v.as_object_mut().ok_or_else(bad)?;
+    top.insert(cam.dev.to_string(), serde_json::json!({ "user": cam.user, "password": cam.pass }));
+    top.entry("cameras").or_insert_with(|| serde_json::json!([])).as_array_mut().ok_or_else(bad)?
+        .push(serde_json::json!({ "name": cam.name, "ip": cam.ip, "dev": cam.dev }));
+    std::fs::remove_file(&new).ok();
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
+    f.write_all(serde_json::to_string_pretty(&v)?.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&new, &file)
+}
+
 async fn handle(mut sock: TcpStream, app: Arc<App>, ctrl: Ctrl) {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 2048];
@@ -427,29 +517,10 @@ async fn handle(mut sock: TcpStream, app: Arc<App>, ctrl: Ctrl) {
                 .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             format!("snap_{secs}.jpg")
         };
-        let clen: usize = head.lines()
-            .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
-            .and_then(|l| l.split(':').nth(1))
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(0);
-        if clen == 0 || clen > 8_000_000 {
+        let Some(body) = read_body(&mut sock, &buf, 8_000_000).await else {
             let _ = sock.write_all(b"HTTP/1.1 400 Bad\r\nConnection: close\r\n\r\n").await;
             return;
-        }
-        let hend = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4).unwrap_or(buf.len());
-        let mut body = buf[hend..].to_vec();
-        while body.len() < clen {
-            match sock.read(&mut tmp).await {
-                Ok(0) => break,
-                Ok(n) => body.extend_from_slice(&tmp[..n]),
-                Err(_) => break,
-            }
-        }
-        if body.len() < clen {
-            let _ = sock.write_all(b"HTTP/1.1 400 Bad\r\nConnection: close\r\n\r\n").await;
-            return;
-        }
-        body.truncate(clen);
+        };
         let dir = app.rec(cam);
         std::fs::create_dir_all(&dir).ok();
         let ok = std::fs::write(dir.join(&fname), &body).is_ok();
@@ -457,6 +528,44 @@ async fn handle(mut sock: TcpStream, app: Arc<App>, ctrl: Ctrl) {
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
         let _ = sock.write_all(resp.as_bytes()).await;
+        return;
+    }
+
+    // cameras on this network: GET /api/scan -> JSON [{dev,ip,name}], name is null for a new one
+    if method == "GET" && path == "/api/scan" {
+        let body = match discovery::discover(2500).await {
+            Ok(list) => {
+                let cams = app.cams();
+                let list: Vec<_> = list.iter().map(|f| serde_json::json!({
+                    "dev": f.dev, "ip": f.ip,
+                    "name": cams.iter().find(|c| c.dev == f.dev).map(|c| &c.name),
+                })).collect();
+                serde_json::json!({ "cameras": list })
+            }
+            Err(e) => serde_json::json!({ "error": format!("Scan failed: {e}") }),
+        };
+        send_json(&mut sock, &body).await;
+        return;
+    }
+
+    // add a camera: POST /api/cameras {dev,name,user,password}
+    if method == "POST" && path == "/api/cameras" {
+        // a page of another site can't send this type without asking first, so it can't add cameras
+        let json = head.lines().any(|l| {
+            let l = l.to_ascii_lowercase();
+            l.starts_with("content-type:") && l.contains("application/json")
+        });
+        let body = if json { read_body(&mut sock, &buf, 4096).await } else { None };
+        let req = body.and_then(|b| serde_json::from_slice(&b).ok());
+        let done = match req {
+            Some(req) => add_camera(&app, &ctrl, &req).await,
+            None => Err("Bad request".into()),
+        };
+        let body = match done {
+            Ok(name) => serde_json::json!({ "name": name }),
+            Err(e) => serde_json::json!({ "error": e }),
+        };
+        send_json(&mut sock, &body).await;
         return;
     }
 
@@ -641,7 +750,7 @@ async fn send_file(sock: &mut TcpStream, file: &Path, ctype: &str, range: Option
 fn write_page(app: &App) {
     let web = app.base.join("web");
     std::fs::create_dir_all(&web).ok();
-    let names: Vec<String> = app.cams.iter().map(|c| c.name.clone()).collect();
+    let names: Vec<String> = app.cams().into_iter().map(|c| c.name).collect();
     let cams_json = serde_json::to_string(&names).unwrap();
     let page = PAGE.replace("{cams_json}", &cams_json);
     std::fs::write(web.join("index.html"), page).ok();
@@ -685,7 +794,7 @@ async fn main() {
     let app = Arc::new(app);
     let ctrl: Ctrl = Arc::new(Mutex::new(HashMap::new()));
 
-    for cam in app.cams.clone() {
+    for cam in app.cams() {
         let a = app.clone();
         let c = ctrl.clone();
         tokio::spawn(camera_task(a, cam, c));
@@ -698,7 +807,7 @@ async fn main() {
     let listener = TcpListener::bind(("0.0.0.0", app.port)).await.expect("bind");
     log!("v380rs live: http://localhost:{}/   cameras: {}",
          app.port,
-         app.cams.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", "));
+         app.cams().into_iter().map(|c| c.name).collect::<Vec<_>>().join(", "));
     loop {
         if let Ok((sock, _)) = listener.accept().await {
             let a = app.clone();
@@ -729,6 +838,10 @@ const PAGE: &str = r###"<!doctype html><html lang="en"><head><meta charset=utf-8
  .tabs button:hover{color:var(--ink)}
  .tabs button.on{background:var(--acc);color:#fff;box-shadow:0 3px 10px rgba(59,130,246,.4)}
  .pill{justify-self:end;display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;color:var(--ink);background:var(--panel);border:1px solid var(--line);padding:7px 13px;border-radius:999px}
+ .hright{justify-self:end;display:flex;align-items:center;gap:8px}
+ .addbtn{display:flex;align-items:center;gap:6px;background:var(--acc);border:0;color:#fff;font-size:12px;font-weight:700;padding:9px 14px;border-radius:999px;cursor:pointer;white-space:nowrap}
+ .addbtn:hover{filter:brightness(1.12)}
+ .addbtn:disabled{opacity:.5;cursor:default}
  .dot{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 0 rgba(34,197,94,.5);animation:pulse 2s infinite;flex:none}
  @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(34,197,94,.5)}70%{box-shadow:0 0 0 7px rgba(34,197,94,0)}100%{box-shadow:0 0 0 0 rgba(34,197,94,0)}}
  main{display:flex;flex-direction:column;gap:18px;padding:20px;max-width:1140px;margin:0 auto;width:100%}
@@ -813,11 +926,26 @@ const PAGE: &str = r###"<!doctype html><html lang="en"><head><meta charset=utf-8
  .modal.on{display:flex}
  .mwrap{position:relative;max-width:900px;width:100%}
  .mwrap video{width:100%;border-radius:14px;background:#000;box-shadow:0 20px 60px rgba(0,0,0,.6)}
+ .abox{position:relative;width:100%;max-width:440px;max-height:90vh;overflow:auto;background:var(--panel);border:1px solid var(--line2);border-radius:18px;padding:20px}
+ .abox h3{margin:0 0 4px;font-size:17px}
+ .abox p{margin:0 0 14px;color:var(--mut);font-size:13px;line-height:1.45}
+ .abox .x{position:absolute;top:14px;right:14px;width:32px;height:32px;border-radius:50%;border:1px solid var(--line2);background:var(--panel2);color:var(--ink);cursor:pointer}
+ .found{display:flex;align-items:center;gap:10px;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:11px 13px;margin-bottom:8px;font-size:13.5px}
+ .found div{flex:1;min-width:0}
+ .found small{display:block;color:var(--mut);font-size:12px;margin-top:2px}
+ .found .have{color:var(--ok);font-size:12px;font-weight:700}
+ .abox label{display:block;font-size:12px;font-weight:600;color:var(--mut);margin-bottom:12px}
+ .abox input{display:block;width:100%;margin-top:5px;padding:11px 12px;font-size:16px;color:var(--ink);background:var(--panel2);border:1px solid var(--line2);border-radius:10px}
+ .aerr{color:#fca5a5;font-size:13px;margin-bottom:12px}
+ .aerr:empty{display:none}
+ .arow{display:flex;gap:8px;justify-content:flex-end;margin-top:6px}
+ .ghost{background:transparent;border:1px solid var(--line2);color:var(--ink);font-size:12px;font-weight:700;padding:9px 14px;border-radius:999px;cursor:pointer}
  .mclose{position:absolute;top:-14px;right:-10px;width:36px;height:36px;border-radius:50%;border:1px solid var(--line2);background:var(--panel2);color:var(--ink);cursor:pointer;font-size:15px}
  @media(max-width:780px){
   header{grid-template-columns:1fr auto;row-gap:10px}
   .brand small{display:none}
-  .tabs{grid-column:1/-1;justify-self:stretch}
+  .tabs{grid-column:1/-1;justify-self:stretch;order:1}
+  .hright .pill{display:none}
   .tabs button{flex:1;justify-content:center}
   .cam{grid-template-columns:1fr;grid-template-areas:"head" "stage" "ctrl"}
   .controls{border-left:0;border-top:1px solid var(--line)}
@@ -830,11 +958,12 @@ const PAGE: &str = r###"<!doctype html><html lang="en"><head><meta charset=utf-8
   <button id=tabLive class=on><svg viewBox="0 0 24 24"><circle cx=12 cy=12 r=2.5 /><path d="M16.5 7.5a6 6 0 010 9M7.5 16.5a6 6 0 010-9"/></svg>Live</button>
   <button id=tabRec><svg viewBox="0 0 24 24"><circle cx=12 cy=12 r=9 /><path d="M12 7v5l3 2"/></svg>Recordings</button>
  </nav>
- <div class=pill><span class=dot></span><span id=cnt></span></div>
+ <div class=hright><div class=pill><span class=dot></span><span id=cnt></span></div><button class=addbtn id=addbtn>+ Add camera</button></div>
 </header>
 <main id=g></main>
 <section id=recs style="display:none"></section>
 <div class=modal id=modal><div class=mwrap><button class=mclose id=mclose>&#10005;</button><video id=mvid controls autoplay></video><img id=mimg style="display:none;width:100%;border-radius:14px"></div></div>
+<div class=modal id=addm><div class=abox role=dialog aria-label="Add camera"><button class=x id=addx aria-label=Close>&#10005;</button><div id=addc></div></div></div>
 <div class=toast id=toast></div>
 <script>
 const cams={cams_json};
@@ -891,7 +1020,7 @@ for(const c of cams){
  s.querySelector('[data-full]').onclick=()=>{if(v.requestFullscreen)v.requestFullscreen();};
  const src='/'+c+'/index.m3u8';
  function load(){
-  if(v.canPlayType('application/vnd.apple.mpegurl')){v.src=src;v.play().catch(()=>{});}
+  if(v.canPlayType('application/vnd.apple.mpegurl')){v.onerror=()=>setTimeout(load,2000);v.src=src;v.play().catch(()=>{});}
   else if(window.Hls&&Hls.isSupported()){const h=new Hls({liveSyncDuration:3,lowLatencyMode:true});h.loadSource(src);h.attachMedia(v);h.on(Hls.ERROR,(e,d)=>{if(d.fatal){h.destroy();setTimeout(load,2000);}});}
  }
  load();
@@ -965,4 +1094,42 @@ async function loadRecs(){
 }
 tabLive.onclick=()=>{tabLive.classList.add('on');tabRec.classList.remove('on');mainEl.style.display='';recs.style.display='none';};
 tabRec.onclick=()=>{tabRec.classList.add('on');tabLive.classList.remove('on');mainEl.style.display='none';recs.style.display='';loadRecs();};
+// ---- add camera ----
+const addm=document.getElementById('addm'),addc=document.getElementById('addc');
+let addBusy=false,scanNo=0;
+function closeAdd(){if(addBusy)return;scanNo++;addm.classList.remove('on');addc.innerHTML='';}
+document.getElementById('addx').onclick=closeAdd;
+document.getElementById('addbtn').onclick=()=>{addm.classList.add('on');scan();};
+async function scan(){
+ const my=++scanNo;
+ addc.innerHTML='<h3>Add camera</h3><p>Searching your Wi-Fi for cameras\u2026</p>';
+ let r;try{r=await fetch('/api/scan').then(x=>x.json());}catch(e){r={error:'Could not reach the app'};}
+ if(my!==scanNo)return;
+ const list=(r.cameras||[]).sort((a,b)=>!!a.name-!!b.name),fresh=list.filter(x=>!x.name).length;
+ addc.innerHTML='<h3>Add camera</h3><p></p><div class=list></div><div class=arow><button class=ghost>Scan again</button></div>';
+ addc.querySelector('p').textContent=r.error||(fresh?fresh+' new camera'+(fresh>1?'s':'')+' found.':'No new camera found. Check that it is on and connected to the same Wi-Fi as this computer.');
+ addc.querySelector('.ghost').onclick=scan;
+ for(const f of list){
+  const d=document.createElement('div');d.className='found';
+  d.innerHTML='<div><b></b><small></small></div>';
+  d.querySelector('b').textContent=f.name||'New camera';d.querySelector('small').textContent='ID '+f.dev+' \u00b7 '+f.ip;
+  if(f.name){const h=document.createElement('span');h.className='have';h.textContent='Added';d.appendChild(h);}
+  else{const b=document.createElement('button');b.className='addbtn';b.textContent='Add';b.onclick=()=>addForm(f);d.appendChild(b);}
+  addc.querySelector('.list').appendChild(d);
+ }
+}
+function addForm(f){
+ addc.innerHTML='<h3>Add camera</h3><p></p><form><label>Name<input name=name maxlength=24 placeholder="e.g. gate" required></label><label>Username<input name=user value=admin autocapitalize=off autocomplete=off required></label><label>Camera password (set in the V380 app)<input name=password type=password autocomplete=new-password></label><div class=aerr role=alert></div><div class=arow><button type=button class=ghost>Back</button><button class=addbtn>Add camera</button></div></form>';
+ addc.querySelector('p').textContent='ID '+f.dev+' \u00b7 '+f.ip;
+ const fm=addc.querySelector('form'),er=addc.querySelector('.aerr'),ok=fm.querySelector('.addbtn');
+ fm.querySelector('.ghost').onclick=()=>{if(!addBusy)scan();};fm.elements.name.focus();
+ fm.onsubmit=async e=>{
+  e.preventDefault();if(addBusy)return;addBusy=true;ok.disabled=true;ok.textContent='Checking\u2026';er.textContent='';
+  let r;try{r=await fetch('/api/cameras',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({dev:f.dev,name:fm.elements.name.value,user:fm.elements.user.value.trim(),password:fm.elements.password.value})}).then(x=>x.json());}catch(x){r={error:'Could not reach the app'};}
+  if(r.error){er.textContent=r.error;ok.disabled=false;ok.textContent='Add camera';addBusy=false;return;}
+  ok.textContent='Starting\u2026';
+  for(let i=0;i<20;i++){try{if((await fetch('/'+r.name+'/index.m3u8')).ok)break;}catch(x){}await new Promise(z=>setTimeout(z,1000));}
+  location.reload();
+ };
+}
 </script></body></html>"###;
